@@ -1,0 +1,392 @@
+diff --git a/frontend/src/locales/store.ts b/frontend/src/locales/store.ts
+index 3b956a6..b9836af 100644
+--- a/frontend/src/locales/store.ts
++++ b/frontend/src/locales/store.ts
+@@ -13,6 +13,7 @@ export default {
+   按修改时间: { tw: "按修改時間", en: "By date modified", ja: "更新日時順", ko: "수정한 날짜순" },
+   按名称: { tw: "按名稱", en: "By name", ja: "名前順", ko: "이름순" },
+   按大小: { tw: "按大小", en: "By size", ja: "サイズ順", ko: "크기순" },
++  按视频时长: { tw: "按影片時長", en: "By video duration", ja: "動画の長さ順", ko: "동영상 길이순" },
+   钴蓝: { tw: "鈷藍", en: "Cobalt", ja: "コバルト", ko: "코발트" },
+   青碧: { tw: "青碧", en: "Teal", ja: "ティール", ko: "틸" },
+   紫晶: { tw: "紫晶", en: "Amethyst", ja: "アメジスト", ko: "자수정" },
+diff --git a/frontend/src/store.test.ts b/frontend/src/store.test.ts
+index a8df6d6..1ab1882 100644
+--- a/frontend/src/store.test.ts
++++ b/frontend/src/store.test.ts
+@@ -6,9 +6,9 @@ const entry = (p: Partial<Entry>): Entry => ({ id: "", name: "", size: 0, modifi
+ 
+ describe("sortEntries", () => {
+   const rows = [
+-    entry({ id: "b", name: "贝", size: 2, modifiedTime: "2026-01-02T00:00:00Z" }),
+-    entry({ id: "a", name: "啊", size: 3, modifiedTime: "2026-01-03T00:00:00Z" }),
+-    entry({ id: "c", name: "次", size: 1, modifiedTime: "bad-date" }),
++    entry({ id: "b", name: "贝", size: 2, modifiedTime: "2026-01-02T00:00:00Z", duration: 60 }),
++    entry({ id: "a", name: "啊", size: 3, modifiedTime: "2026-01-03T00:00:00Z", duration: 600 }),
++    entry({ id: "c", name: "次", size: 1, modifiedTime: "bad-date", duration: 0 }),
+   ];
+   it("sorts by pinyin name, size and date in both directions without mutating", () => {
+     expect(sortEntries(rows, "name", true).map((r) => r.id)).toEqual(["a", "b", "c"]);
+@@ -16,6 +16,9 @@ describe("sortEntries", () => {
+     expect(sortEntries(rows, "size", true).map((r) => r.id)).toEqual(["c", "b", "a"]);
+     // An unparsable date compares as equal, never as NaN.
+     expect(sortEntries(rows, "modified", false).slice(0, 2).map((r) => r.id)).toEqual(["a", "b"]);
++    // Duration: longest/shortest first, unknown (0) last either way.
++    expect(sortEntries(rows, "duration", false).map((r) => r.id)).toEqual(["a", "b", "c"]);
++    expect(sortEntries(rows, "duration", true).map((r) => r.id)).toEqual(["b", "a", "c"]);
+     expect(rows.map((r) => r.id)).toEqual(["b", "a", "c"]);
+   });
+ });
+diff --git a/frontend/src/store.ts b/frontend/src/store.ts
+index e982712..d9a60c6 100644
+--- a/frontend/src/store.ts
++++ b/frontend/src/store.ts
+@@ -249,11 +249,12 @@ export type LibraryView = "all" | "recent" | "starred" | "trash";
+ export type CategoryFilter = "all" | "video" | "image" | "document" | "audio" | "other";
+ /** All Files's Browse Scope: one folder, one drive, or every signed-in account. */
+ export type FilesScope = "folder" | "drive" | "accounts";
+-export type SortKey = "modified" | "name" | "size";
++export type SortKey = "modified" | "name" | "size" | "duration";
+ export const sorts: { key: SortKey; label: string }[] = [
+   { key: "modified", get label() { return t("按修改时间"); } },
+   { key: "name", get label() { return t("按名称"); } },
+   { key: "size", get label() { return t("按大小"); } },
++  { key: "duration", get label() { return t("按视频时长"); } },
+ ];
+ 
+ // Settings · General · Accent Color. The colours are style.css's Skins blocks; cobalt is
+@@ -3917,6 +3918,15 @@ export function sortEntries(rows: Entry[], key: SortKey, asc: boolean): Entry[]
+         return a.name.localeCompare(b.name, "zh") * dir;
+       case "size":
+         return (a.size - b.size) * dir;
++      case "duration": {
++        // Unknown runtimes (0) stay last in both directions.
++        const da = a.duration > 0 ? a.duration : Number.POSITIVE_INFINITY;
++        const db = b.duration > 0 ? b.duration : Number.POSITIVE_INFINITY;
++        if (da === db) return 0;
++        if (!Number.isFinite(da)) return 1;
++        if (!Number.isFinite(db)) return -1;
++        return (da - db) * dir;
++      }
+       default:
+         return (Date.parse(a.modifiedTime) - Date.parse(b.modifiedTime) || 0) * dir;
+     }
+diff --git a/internal/index/stats.go b/internal/index/stats.go
+index 2ad317a..8f405a9 100644
+--- a/internal/index/stats.go
++++ b/internal/index/stats.go
+@@ -97,7 +97,7 @@ ORDER BY w.total DESC, name_lower, id LIMIT ?`, root, KindFolder, limit)
+ 		var r Sized
+ 		if err := rows.Scan(&r.ID, &r.ParentID, &r.Kind, &r.Name, &r.MimeType, &r.FileExtension, &r.Size,
+ 			&r.Starred, &r.Trashed, &r.DeleteTime, &r.Phase, &r.CreatedTime, &r.ModifiedTime, &r.ThumbnailLink,
+-			&r.Hash, &r.FolderType, &r.Category, &r.Total); err != nil {
++			&r.Hash, &r.FolderType, &r.Category, &r.Duration, &r.Total); err != nil {
+ 			return nil, fmt.Errorf("index: largest below %s: %w", root, err)
+ 		}
+ 		out = append(out, r)
+diff --git a/internal/index/store.go b/internal/index/store.go
+index 883f752..dcce876 100644
+--- a/internal/index/store.go
++++ b/internal/index/store.go
+@@ -20,11 +20,13 @@ import (
+ // schemaVersion is stored under the "schema" meta key. A mismatch on Open
+ // drops the files table: there is no migration path, only a re-walk.
+ // 3: starred is read from the STAR system tag; older walks stored false.
++// 4: duration (seconds, from params.duration) is stored so the file
++// list can sort by video runtime; older walks never kept it.
+ //
+ // Bump it whenever the column set changes. Four sites must move together:
+ // CREATE TABLE in schema, upsertSQL, the Upsert args and
+ // selectColumns/scanRow; TestUpsertRoundTripsAndOverwrites catches a drift.
+-const schemaVersion = "3"
++const schemaVersion = "4"
+ 
+ // Meta keys. The walk state lives here so the index file is self-describing.
+ const (
+@@ -58,6 +60,10 @@ type Row struct {
+ 	Hash, FolderType                                string
+ 	// Category is services.categoryOf(file), stored so the chips filter in SQL.
+ 	Category string
++	// Duration is the runtime in seconds the server reported
++	// (params.duration, else a media variant); 0 when unknown —
++	// folders and non-media files. Duration sorts put 0 last either way.
++	Duration float64
+ }
+ 
+ // Patch is a partial update; nil fields are left alone. Trashed applies to
+@@ -91,7 +97,7 @@ type Query struct {
+ 	ParentID string // ScopeFolder only; "" = root
+ 	Needle   string // ScopeSearch (required) and ScopeFiles; case-insensitive substring of the name
+ 	Category string // "" | "video" | "image" | "document" | "audio" | "other" (every file none of the others takes; folders count here in ScopeFolder)
+-	Sort     string // "modified" | "created" | "name" | "size"
++	Sort     string // "modified" | "created" | "name" | "size" | "duration"
+ 	Asc      bool
+ 	Offset   int
+ 	Limit    int // clamped to maxLimit; <= 0 means maxLimit
+@@ -117,7 +123,7 @@ CREATE TABLE IF NOT EXISTS files (
+   starred INTEGER NOT NULL, trashed INTEGER NOT NULL, delete_time TEXT NOT NULL, phase TEXT NOT NULL,
+   created_time TEXT NOT NULL, modified_time TEXT NOT NULL,
+   thumbnail_link TEXT NOT NULL, hash TEXT NOT NULL, folder_type TEXT NOT NULL,
+-  category TEXT NOT NULL
++  category TEXT NOT NULL, duration REAL NOT NULL
+ );
+ CREATE INDEX IF NOT EXISTS files_parent ON files(parent_id, trashed, kind);
+ CREATE INDEX IF NOT EXISTS files_starred ON files(starred) WHERE starred = 1;
+@@ -126,6 +132,7 @@ CREATE INDEX IF NOT EXISTS files_name ON files(name_lower);
+ CREATE INDEX IF NOT EXISTS files_modified ON files(modified_time, id);
+ CREATE INDEX IF NOT EXISTS files_created ON files(` + createdSecond + ` DESC, ` + createdFraction + ` DESC, id) WHERE trashed = 0;
+ CREATE INDEX IF NOT EXISTS files_size ON files(size, id);
++CREATE INDEX IF NOT EXISTS files_duration ON files(duration, id);
+ CREATE INDEX IF NOT EXISTS files_library ON files(id) WHERE trashed = 0 AND kind != 'drive#folder' AND category = 'video' AND phase = 'PHASE_TYPE_COMPLETE';
+ CREATE TABLE IF NOT EXISTS walk_seen (id TEXT PRIMARY KEY) WITHOUT ROWID;
+ CREATE TABLE IF NOT EXISTS rebuild_baseline (id TEXT PRIMARY KEY) WITHOUT ROWID;
+@@ -239,8 +246,8 @@ func (s *Store) SetMeta(key, value string) error {
+ 
+ const upsertSQL = `INSERT INTO files(
+   id, parent_id, kind, name, name_lower, mime_type, file_extension, size,
+-  starred, trashed, delete_time, phase, created_time, modified_time, thumbnail_link, hash, folder_type, category
+-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
++  starred, trashed, delete_time, phase, created_time, modified_time, thumbnail_link, hash, folder_type, category, duration
++) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ ON CONFLICT(id) DO UPDATE SET
+   parent_id = excluded.parent_id, kind = excluded.kind, name = excluded.name,
+   name_lower = excluded.name_lower, mime_type = excluded.mime_type,
+@@ -248,7 +255,8 @@ ON CONFLICT(id) DO UPDATE SET
+   starred = excluded.starred, trashed = excluded.trashed, delete_time = excluded.delete_time, phase = excluded.phase,
+   created_time = excluded.created_time, modified_time = excluded.modified_time,
+   thumbnail_link = excluded.thumbnail_link, hash = excluded.hash,
+-  folder_type = excluded.folder_type, category = excluded.category`
++  folder_type = excluded.folder_type, category = excluded.category,
++  duration = CASE WHEN excluded.duration > 0 THEN excluded.duration ELSE duration END`
+ 
+ // Upsert writes rows in one transaction, replacing every column of an
+ // existing id.
+@@ -296,7 +304,7 @@ func (s *Store) upsert(rows []Row, seen bool) error {
+ 		}
+ 		if _, err := stmt.Exec(
+ 			r.ID, r.ParentID, r.Kind, r.Name, strings.ToLower(r.Name), r.MimeType, r.FileExtension, r.Size,
+-			r.Starred, r.Trashed, r.DeleteTime, r.Phase, r.CreatedTime, r.ModifiedTime, r.ThumbnailLink, r.Hash, r.FolderType, r.Category,
++			r.Starred, r.Trashed, r.DeleteTime, r.Phase, r.CreatedTime, r.ModifiedTime, r.ThumbnailLink, r.Hash, r.FolderType, r.Category, r.Duration,
+ 		); err != nil {
+ 			return fmt.Errorf("index: upsert %s: %w", r.ID, err)
+ 		}
+@@ -656,12 +664,12 @@ func (s *Store) UsageByCategory() (map[string]int64, error) {
+ }
+ 
+ const selectColumns = `id, parent_id, kind, name, mime_type, file_extension, size,
+-  starred, trashed, delete_time, phase, created_time, modified_time, thumbnail_link, hash, folder_type, category`
++  starred, trashed, delete_time, phase, created_time, modified_time, thumbnail_link, hash, folder_type, category, duration`
+ 
+ func scanRow(sc interface{ Scan(...any) error }) (Row, error) {
+ 	var r Row
+ 	err := sc.Scan(&r.ID, &r.ParentID, &r.Kind, &r.Name, &r.MimeType, &r.FileExtension, &r.Size,
+-		&r.Starred, &r.Trashed, &r.DeleteTime, &r.Phase, &r.CreatedTime, &r.ModifiedTime, &r.ThumbnailLink, &r.Hash, &r.FolderType, &r.Category)
++		&r.Starred, &r.Trashed, &r.DeleteTime, &r.Phase, &r.CreatedTime, &r.ModifiedTime, &r.ThumbnailLink, &r.Hash, &r.FolderType, &r.Category, &r.Duration)
+ 	return r, err
+ }
+ 
+@@ -810,6 +818,11 @@ func (s *Store) Query(q Query) ([]Row, int, error) {
+ 		key = "size"
+ 	case "created":
+ 		key = createdSecond
++	case "duration":
++		// Unknown runtimes (0: folders, non-media) stay last in both
++		// directions, so ascending is shortest video first, not the
++		// files with no runtime at all.
++		key = "(duration <= 0), duration"
+ 	}
+ 	dir := "DESC"
+ 	if q.Asc {
+@@ -822,10 +835,16 @@ func (s *Store) Query(q Query) ([]Row, int, error) {
+ 	if limit <= 0 || limit > maxLimit {
+ 		limit = maxLimit
+ 	}
+-	order := fmt.Sprintf(" ORDER BY (kind = '%s') DESC, %s %s, id LIMIT ? OFFSET ?", KindFolder, key, dir)
++	// Equal runtimes (and the folders, all unknown) fall back to name,
++	// so a duration-sorted folder still reads in a stable order.
++	tie := "id"
++	if q.Sort == "duration" {
++		tie = "name_lower, id"
++	}
++	order := fmt.Sprintf(" ORDER BY (kind = '%s') DESC, %s %s, %s LIMIT ? OFFSET ?", KindFolder, key, dir, tie)
+ 	if q.Scope == ScopeFiles {
+ 		// No folders to put first; the bare key lets SQLite walk its index.
+-		order = fmt.Sprintf(" ORDER BY %s %s, id LIMIT ? OFFSET ?", key, dir)
++		order = fmt.Sprintf(" ORDER BY %s %s, %s LIMIT ? OFFSET ?", key, dir, tie)
+ 	}
+ 	rows, err := tx.Query("SELECT "+selectColumns+" FROM files"+cond+order, append(args, limit, q.Offset)...)
+ 	if err != nil {
+@@ -898,7 +917,7 @@ type Search struct {
+ 	// Under, when non-empty, keeps only rows somewhere below one of these
+ 	// folders; the folders themselves are not matches.
+ 	Under  []string
+-	Sort   string // "" (= modified) | "modified" | "created" | "size" | "name"
++	Sort   string // "" (= modified) | "modified" | "created" | "size" | "name" | "duration"
+ 	Asc    bool
+ 	Limit  int // clamped to maxLimit; <= 0 means maxLimit
+ 	Offset int // number of matching rows to skip
+@@ -1049,6 +1068,8 @@ var searchOrder = map[string]string{
+ 	"created":  "created_time",
+ 	"size":     "size",
+ 	"name":     "name_lower",
++	// Unknown runtimes last in both directions, as in Query.
++	"duration": "(duration <= 0), duration",
+ }
+ 
+ // Search returns up to Limit live rows matching q and how many match in
+@@ -1082,6 +1103,9 @@ func (s *Store) Search(q Search) ([]Row, int, error) {
+ 		limit = maxLimit
+ 	}
+ 	order := key + " " + dir + ", id"
++	if q.Sort == "duration" {
++		order = key + " " + dir + ", name_lower, id"
++	}
+ 	orderArgs := args
+ 	if q.OrderIDs != nil {
+ 		encoded, err := json.Marshal(q.OrderIDs)
+diff --git a/internal/index/store_test.go b/internal/index/store_test.go
+index cd2a02b..2eca589 100644
+--- a/internal/index/store_test.go
++++ b/internal/index/store_test.go
+@@ -52,7 +52,7 @@ func TestUpsertRoundTripsAndOverwrites(t *testing.T) {
+ 	s := openTemp(t)
+ 	row := Row{ID: "f1", ParentID: "p", Kind: "drive#file", Name: "A.MKV", MimeType: "video/x-matroska",
+ 		FileExtension: ".mkv", Size: 42, Starred: true, Phase: "PHASE_TYPE_COMPLETE", CreatedTime: "c",
+-		ModifiedTime: "m", ThumbnailLink: "https://t", Hash: "h", FolderType: "", Category: "video"}
++		ModifiedTime: "m", ThumbnailLink: "https://t", Hash: "h", FolderType: "", Category: "video", Duration: 123.5}
+ 	if err := s.Upsert([]Row{row}); err != nil {
+ 		t.Fatalf("upsert: %v", err)
+ 	}
+@@ -151,6 +151,9 @@ func TestQueryFolderOrdersFoldersFirstAndPaginates(t *testing.T) {
+ 		folder("d5", "", "aaa"),
+ 		file("f6", "other", "elsewhere", 1),
+ 	}
++	rows[0].Duration = 600 // f1, longest
++	rows[1].Duration = 60  // f2, shortest
++	// f4 keeps Duration 0: unknown, last in both directions.
+ 	trashed := file("f7", "", "gone", 5)
+ 	trashed.Trashed = true
+ 	rows = append(rows, trashed)
+@@ -183,6 +186,15 @@ func TestQueryFolderOrdersFoldersFirstAndPaginates(t *testing.T) {
+ 		t.Errorf("video modified desc = %v", ids(got))
+ 	}
+ 
++	got, _, _ = s.Query(Query{Scope: ScopeFolder, Sort: "duration", Asc: false})
++	if !sameIDs(ids(got), "d5", "d3", "f1", "f2", "f4") {
++		t.Errorf("duration desc = %v, want folders first, longest first, unknown last", ids(got))
++	}
++	got, _, _ = s.Query(Query{Scope: ScopeFolder, Sort: "duration", Asc: true})
++	if !sameIDs(ids(got), "d5", "d3", "f2", "f1", "f4") {
++		t.Errorf("duration asc = %v, want folders first, shortest first, unknown last", ids(got))
++	}
++
+ 	got, _, _ = s.Query(Query{Scope: ScopeTrash})
+ 	if !sameIDs(ids(got), "f7") {
+ 		t.Errorf("trash = %v", ids(got))
+diff --git a/internal/services/aggregate_accounts.go b/internal/services/aggregate_accounts.go
+index d145daf..9dc516d 100644
+--- a/internal/services/aggregate_accounts.go
++++ b/internal/services/aggregate_accounts.go
+@@ -60,7 +60,7 @@ func (d *DriveService) ListAllAccounts(req ListRequest, cursor string, query *AI
+ 	if q.Category == "all" {
+ 		q.Category = ""
+ 	}
+-	if q.Sort != "name" && q.Sort != "size" {
++	if q.Sort != "name" && q.Sort != "size" && q.Sort != "duration" {
+ 		q.Sort = "modified"
+ 	}
+ 	var advanced *AIQuery
+@@ -359,6 +359,16 @@ func aggregateLess(a index.Row, accountA string, playsA map[string]RecentPlay, b
+ 		} else if a.Size > b.Size {
+ 			cmp = 1
+ 		}
++	case "duration":
++		// Unknown runtimes last in both directions, as in the index.
++		if (a.Duration <= 0) != (b.Duration <= 0) {
++			return b.Duration <= 0
++		}
++		if a.Duration < b.Duration {
++			cmp = -1
++		} else if a.Duration > b.Duration {
++			cmp = 1
++		}
+ 	default:
+ 		cmp = strings.Compare(a.ModifiedTime, b.ModifiedTime)
+ 	}
+diff --git a/internal/services/drive.go b/internal/services/drive.go
+index cdd4ce0..19c285b 100644
+--- a/internal/services/drive.go
++++ b/internal/services/drive.go
+@@ -147,8 +147,9 @@ type Entry struct {
+ 	// Category groups the entry for filtering and for the fallback icon:
+ 	// video, image, audio, document, archive or other.
+ 	Category string `json:"category"`
+-	// Duration in seconds, present only when the listing carried media
+-	// variants. The card hides the badge rather than showing a zero.
++	// Duration in seconds: params.duration from the listing (kept in
++	// the index), else a media variant. The card hides the badge
++	// rather than showing a zero.
+ 	Duration float64 `json:"duration"`
+ 	// Preview selects the viewer family: image, pdf, text, document, or empty.
+ 	Preview string `json:"preview"`
+@@ -180,7 +181,7 @@ type ListRequest struct {
+ 	ParentID string `json:"parentId"` // View == "all"; "" is the root
+ 	Query    string `json:"query"`    // View == "search" (required) | "files" | "recent"
+ 	Category string `json:"category"` // "all" | "video" | "image" | "document" | "audio" | "other"
+-	Sort     string `json:"sort"`     // "modified" | "name" | "size"
++	Sort     string `json:"sort"`     // "modified" | "name" | "size" | "duration"
+ 	Asc      bool   `json:"asc"`
+ 	// Offset pages an indexed listing; PageToken pages a live one.
+ 	Offset    int    `json:"offset"`
+@@ -1880,6 +1881,7 @@ func toRow(f drive.File) index.Row {
+ 		Hash:          f.Hash,
+ 		FolderType:    f.FolderType,
+ 		Category:      categoryOf(f),
++		Duration:      fileDuration(f),
+ 	}
+ }
+ 
+@@ -1887,7 +1889,7 @@ func toRow(f drive.File) index.Row {
+ // same toEntry as a server one and playability, preview and category are
+ // decided in one place.
+ func rowToFile(r index.Row) drive.File {
+-	return drive.File{
++	f := drive.File{
+ 		ID:            r.ID,
+ 		ParentID:      r.ParentID,
+ 		Kind:          r.Kind,
+@@ -1905,6 +1907,10 @@ func rowToFile(r index.Row) drive.File {
+ 		Hash:          r.Hash,
+ 		FolderType:    r.FolderType,
+ 	}
++	if r.Duration > 0 {
++		f.Params = map[string]string{"duration": strconv.FormatFloat(r.Duration, 'f', -1, 64)}
++	}
++	return f
+ }
+ 
+ func toEntry(f drive.File) Entry {
+@@ -1924,12 +1930,22 @@ func toEntry(f drive.File) Entry {
+ 		Trashed:      f.Trashed,
+ 		Phase:        f.Phase,
+ 		Category:     categoryOf(f),
+-		Duration:     mediaDuration(f),
++		Duration:     fileDuration(f),
+ 		Preview:      previewOf(f),
+ 		DeleteTime:   f.DeleteTime,
+ 	}
+ }
+ 
++// fileDuration is the runtime a listing reports: params.duration
++// (seconds, on every video row of a plain listing) when present, else a
++// media variant's. Zero when the server reported neither.
++func fileDuration(f drive.File) float64 {
++	if d, err := strconv.ParseFloat(f.Params["duration"], 64); err == nil && d > 0 {
++		return d
++	}
++	return mediaDuration(f)
++}
++
+ // mediaDuration returns the runtime the server reported, or zero when the
+ // response carried no media variants — a listing without usage=PLAY does not.
+ func mediaDuration(f drive.File) float64 {
