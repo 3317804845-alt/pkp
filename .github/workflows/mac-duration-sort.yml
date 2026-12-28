@@ -1,0 +1,76 @@
+name: Mac duration sort build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/mac-duration-sort.yml"
+      - "duration-sort.patch"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mac-duration-sort-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mac:
+    runs-on: macos-15
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Apply duration-sort patch to v1.0.7
+        run: |
+          cp duration-sort.patch "$RUNNER_TEMP/duration-sort.patch"
+          git fetch --depth 1 https://github.com/tonyflux/pkp.git tag v1.0.7
+          git checkout v1.0.7
+          git apply "$RUNNER_TEMP/duration-sort.patch"
+          git diff --stat
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install native build tools
+        run: |
+          brew install cmake ffmpeg
+          go install github.com/wailsapp/wails/v3/cmd/wails3@v3.0.0-beta.28
+      - name: Restore libmpv cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/Library/Caches/pkp/libmpv
+            build/darwin/libmpv
+          key: media-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build/libmpv-common.sh', 'build/darwin/libmpv.sh') }}-${{ hashFiles('internal/pcm/decoder.c', 'internal/pcm/decoder.h') }}
+          restore-keys: |
+            media-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build/libmpv-common.sh', 'build/darwin/libmpv.sh') }}-
+      - run: npm ci
+        working-directory: frontend
+      - name: Frontend checks
+        working-directory: frontend
+        run: npm run i18n && npx vitest run src/store.test.ts --maxWorkers=2
+      - name: Build bundled libmpv
+        run: make libmpv
+      - name: Index tests
+        run: go test ./internal/index/
+      - name: Build macOS DMG
+        run: |
+          make dist
+          codesign --verify --deep --strict bin/pkp.app
+          lipo bin/pkp.app/Contents/MacOS/pkp -verify_arch arm64 x86_64
+          ls -lh bin/*.dmg
+          shasum -a 256 bin/*.dmg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkp-mac-duration-sort
+          path: bin/PKP-1.0.7.dmg
+          if-no-files-found: error
+          retention-days: 14
