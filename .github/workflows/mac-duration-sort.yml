@@ -45,7 +45,8 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
       - name: Install native build tools
         run: |
-          brew install cmake ffmpeg
+          command -v cmake >/dev/null || HOMEBREW_NO_AUTO_UPDATE=1 brew install cmake
+          cmake --version
           go install github.com/wailsapp/wails/v3/cmd/wails3@v3.0.0-beta.28
       - name: Restore libmpv cache
         uses: actions/cache@v4
