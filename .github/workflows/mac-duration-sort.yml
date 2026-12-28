@@ -17,7 +17,11 @@ concurrency:
 
 jobs:
   mac:
-    runs-on: macos-15-intel
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26, macos-15-intel, macos-26-intel]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
@@ -49,7 +53,7 @@ jobs:
           path: |
             ~/Library/Caches/pkp/libmpv
             build/darwin/libmpv
-          key: media-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build/libmpv-common.sh', 'build/darwin/libmpv.sh') }}-${{ hashFiles('internal/pcm/decoder.c', 'internal/pcm/decoder.h') }}
+          key: media-${{ matrix.os }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build/libmpv-common.sh', 'build/darwin/libmpv.sh') }}-${{ hashFiles('internal/pcm/decoder.c', 'internal/pcm/decoder.h') }}
           restore-keys: |
             media-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build/libmpv-common.sh', 'build/darwin/libmpv.sh') }}-
       - run: npm ci
@@ -70,7 +74,7 @@ jobs:
           shasum -a 256 bin/*.dmg
       - uses: actions/upload-artifact@v4
         with:
-          name: pkp-mac-duration-sort
+          name: pkp-mac-duration-sort-${{ matrix.os }}
           path: bin/PKP-1.0.7.dmg
           if-no-files-found: error
           retention-days: 14
