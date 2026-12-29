@@ -1,3 +1,82 @@
+diff --git a/frontend/src/components/AggregateFiles.vue b/frontend/src/components/AggregateFiles.vue
+index 85cc7bc..766ef98 100644
+--- a/frontend/src/components/AggregateFiles.vue
++++ b/frontend/src/components/AggregateFiles.vue
+@@ -184,10 +184,10 @@ onBeforeUnmount(() => { alive = false; serial++; clearTimeout(timer); });
+       </article>
+     </div>
+     <table v-else class="rows">
+-      <thead><tr><th>{{ t("名称") }}</th><th>{{ t("大小") }}</th><th>{{ t("column|位置") }}</th><th></th></tr></thead>
++      <thead><tr><th>{{ t("名称") }}</th><th>{{ t("大小") }}</th><th>{{ t("时长") }}</th><th>{{ t("column|位置") }}</th><th></th></tr></thead>
+       <tbody><tr v-for="entry in rows" :key="entryKey(entry)" :class="{ selected: selected === entryKey(entry) }" tabindex="0" @click="selected = entryKey(entry)" @dblclick="activate(entry)" @keydown.enter="onRowEnter($event, entry)">
+         <td><Icon :name="entry.folder ? 'folder' : entry.category" :size="18" /> <span :title="entry.name">{{ entry.name }}</span></td>
+-        <td>{{ bytes(entry.size) }}</td><td :title="source(entry)">{{ source(entry) }}</td>
++        <td>{{ bytes(entry.size) }}</td><td>{{ clock(entry.duration, "—") }}</td><td :title="source(entry)">{{ source(entry) }}</td>
+         <td class="actions"><button v-if="entry.playable || entry.preview" class="quiet icon" :title="entry.playable ? t('播放') : t('预览')" @click.stop="activate(entry)"><Icon :name="entry.playable ? 'play' : 'eye'" :size="16" /></button><button class="quiet icon" :title="t('下载到电脑')" @click.stop="download(entry)"><Icon name="download" :size="16" /></button><button class="quiet icon" :title="t('进入所属账号管理')" @click.stop="manage(entry)"><Icon name="folder" :size="16" /></button></td>
+       </tr></tbody>
+     </table>
+@@ -236,7 +236,8 @@ onBeforeUnmount(() => { alive = false; serial++; clearTimeout(timer); });
+ .rows td:first-child svg { display: inline-block; margin-right: 8px; }
+ .rows td:first-child span { vertical-align: middle; }
+ .rows th:nth-child(2) { width: 100px; }
+-.rows th:nth-child(3) { width: 30%; }
++.rows th:nth-child(3) { width: 84px; }
++.rows th:nth-child(4) { width: 30%; }
+ .rows th:last-child { width: 110px; }
+ .more { display: flex; justify-content: center; padding: 24px; }
+ footer { flex: none; height: 40px; display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 0 -24px; padding: 0 24px; border-top: 1px solid var(--line); color: var(--fg-dim); font-size: 12px; }
+diff --git a/frontend/src/components/FilesView.vue b/frontend/src/components/FilesView.vue
+index 4451f5e..e6d18ff 100644
+--- a/frontend/src/components/FilesView.vue
++++ b/frontend/src/components/FilesView.vue
+@@ -1115,7 +1115,7 @@ watch(
+ 
+           <table v-else class="rows" :class="{ located, bin: inBin }">
+             <thead>
+-              <tr><th>{{ t("名称") }}</th><th class="num">{{ t("大小") }}</th><th class="dim">{{ inBin ? t("预计清理时间") : located ? t("column|位置") : t("修改时间") }}</th><th class="actions"></th></tr>
++              <tr><th>{{ t("名称") }}</th><th class="num">{{ t("大小") }}</th><th class="dur">{{ t("时长") }}</th><th class="dim">{{ inBin ? t("预计清理时间") : located ? t("column|位置") : t("修改时间") }}</th><th class="actions"></th></tr>
+             </thead>
+             <tbody>
+               <tr
+@@ -1138,6 +1138,7 @@ watch(
+                   </div>
+                 </td>
+                 <td class="num">{{ bytes(folder.size) }}</td>
++                <td class="dur">—</td>
+                 <td class="dim" :title="folder.path">{{ when(folder) }}</td>
+                 <td class="actions">
+                   <div v-if="!inBin" class="cell end">
+@@ -1228,7 +1229,7 @@ watch(
+ 
+           <table v-else class="rows" :class="{ located, bin: inBin }">
+             <thead>
+-              <tr><th>{{ t("名称") }}</th><th class="num">{{ t("大小") }}</th><th class="dim">{{ recent ? t("保存时间") : inBin ? t("预计清理时间") : located ? t("column|位置") : t("修改时间") }}</th><th class="actions"></th></tr>
++              <tr><th>{{ t("名称") }}</th><th class="num">{{ t("大小") }}</th><th class="dur">{{ t("时长") }}</th><th class="dim">{{ recent ? t("保存时间") : inBin ? t("预计清理时间") : located ? t("column|位置") : t("修改时间") }}</th><th class="actions"></th></tr>
+             </thead>
+             <tbody>
+               <tr
+@@ -1258,6 +1259,7 @@ watch(
+                   </div>
+                 </td>
+                 <td class="num">{{ bytes(file.size) }}</td>
++                <td class="dur">{{ clock(file.duration, "—") }}</td>
+                 <td class="dim" :title="file.path">{{ when(file) }}</td>
+                 <td class="actions">
+                   <div class="cell end">
+@@ -2617,6 +2619,13 @@ h2 + .folders + h2,
+   white-space: nowrap;
+ }
+ 
++.rows .dur {
++  width: 84px;
++  text-align: right;
++  font-variant-numeric: tabular-nums;
++  white-space: nowrap;
++}
++
+ .rows .dim {
+   width: 118px;
+   color: var(--fg-dim);
 diff --git a/frontend/src/locales/store.ts b/frontend/src/locales/store.ts
 index 3b956a6..b9836af 100644
 --- a/frontend/src/locales/store.ts
