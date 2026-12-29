@@ -164,7 +164,7 @@ index 2ad317a..8f405a9 100644
  		}
  		out = append(out, r)
 diff --git a/internal/index/store.go b/internal/index/store.go
-index 883f752..dcce876 100644
+index 883f752..df43d7d 100644
 --- a/internal/index/store.go
 +++ b/internal/index/store.go
 @@ -20,11 +20,13 @@ import (
@@ -193,7 +193,15 @@ index 883f752..dcce876 100644
  }
  
  // Patch is a partial update; nil fields are left alone. Trashed applies to
-@@ -91,7 +97,7 @@ type Query struct {
+@@ -69,6 +75,7 @@ type Patch struct {
+ 	ParentID *string
+ 	Starred  *bool
+ 	Trashed  *bool
++	Duration *float64
+ }
+ 
+ // Crumb is one ancestor on a Path.
+@@ -91,7 +98,7 @@ type Query struct {
  	ParentID string // ScopeFolder only; "" = root
  	Needle   string // ScopeSearch (required) and ScopeFiles; case-insensitive substring of the name
  	Category string // "" | "video" | "image" | "document" | "audio" | "other" (every file none of the others takes; folders count here in ScopeFolder)
@@ -202,7 +210,7 @@ index 883f752..dcce876 100644
  	Asc      bool
  	Offset   int
  	Limit    int // clamped to maxLimit; <= 0 means maxLimit
-@@ -117,7 +123,7 @@ CREATE TABLE IF NOT EXISTS files (
+@@ -117,7 +124,7 @@ CREATE TABLE IF NOT EXISTS files (
    starred INTEGER NOT NULL, trashed INTEGER NOT NULL, delete_time TEXT NOT NULL, phase TEXT NOT NULL,
    created_time TEXT NOT NULL, modified_time TEXT NOT NULL,
    thumbnail_link TEXT NOT NULL, hash TEXT NOT NULL, folder_type TEXT NOT NULL,
@@ -211,7 +219,7 @@ index 883f752..dcce876 100644
  );
  CREATE INDEX IF NOT EXISTS files_parent ON files(parent_id, trashed, kind);
  CREATE INDEX IF NOT EXISTS files_starred ON files(starred) WHERE starred = 1;
-@@ -126,6 +132,7 @@ CREATE INDEX IF NOT EXISTS files_name ON files(name_lower);
+@@ -126,6 +133,7 @@ CREATE INDEX IF NOT EXISTS files_name ON files(name_lower);
  CREATE INDEX IF NOT EXISTS files_modified ON files(modified_time, id);
  CREATE INDEX IF NOT EXISTS files_created ON files(` + createdSecond + ` DESC, ` + createdFraction + ` DESC, id) WHERE trashed = 0;
  CREATE INDEX IF NOT EXISTS files_size ON files(size, id);
@@ -219,7 +227,7 @@ index 883f752..dcce876 100644
  CREATE INDEX IF NOT EXISTS files_library ON files(id) WHERE trashed = 0 AND kind != 'drive#folder' AND category = 'video' AND phase = 'PHASE_TYPE_COMPLETE';
  CREATE TABLE IF NOT EXISTS walk_seen (id TEXT PRIMARY KEY) WITHOUT ROWID;
  CREATE TABLE IF NOT EXISTS rebuild_baseline (id TEXT PRIMARY KEY) WITHOUT ROWID;
-@@ -239,8 +246,8 @@ func (s *Store) SetMeta(key, value string) error {
+@@ -239,8 +247,8 @@ func (s *Store) SetMeta(key, value string) error {
  
  const upsertSQL = `INSERT INTO files(
    id, parent_id, kind, name, name_lower, mime_type, file_extension, size,
@@ -230,7 +238,7 @@ index 883f752..dcce876 100644
  ON CONFLICT(id) DO UPDATE SET
    parent_id = excluded.parent_id, kind = excluded.kind, name = excluded.name,
    name_lower = excluded.name_lower, mime_type = excluded.mime_type,
-@@ -248,7 +255,8 @@ ON CONFLICT(id) DO UPDATE SET
+@@ -248,7 +256,8 @@ ON CONFLICT(id) DO UPDATE SET
    starred = excluded.starred, trashed = excluded.trashed, delete_time = excluded.delete_time, phase = excluded.phase,
    created_time = excluded.created_time, modified_time = excluded.modified_time,
    thumbnail_link = excluded.thumbnail_link, hash = excluded.hash,
@@ -240,7 +248,7 @@ index 883f752..dcce876 100644
  
  // Upsert writes rows in one transaction, replacing every column of an
  // existing id.
-@@ -296,7 +304,7 @@ func (s *Store) upsert(rows []Row, seen bool) error {
+@@ -296,7 +305,7 @@ func (s *Store) upsert(rows []Row, seen bool) error {
  		}
  		if _, err := stmt.Exec(
  			r.ID, r.ParentID, r.Kind, r.Name, strings.ToLower(r.Name), r.MimeType, r.FileExtension, r.Size,
@@ -249,7 +257,18 @@ index 883f752..dcce876 100644
  		); err != nil {
  			return fmt.Errorf("index: upsert %s: %w", r.ID, err)
  		}
-@@ -656,12 +664,12 @@ func (s *Store) UsageByCategory() (map[string]int64, error) {
+@@ -349,6 +358,10 @@ func (s *Store) Patch(id string, p Patch) error {
+ 		sets = append(sets, "starred = ?")
+ 		args = append(args, *p.Starred)
+ 	}
++	if p.Duration != nil {
++		sets = append(sets, "duration = ?")
++		args = append(args, *p.Duration)
++	}
+ 	if len(sets) > 0 {
+ 		if _, err := s.db.Exec("UPDATE files SET "+strings.Join(sets, ", ")+" WHERE id = ?", append(args, id)...); err != nil {
+ 			return fmt.Errorf("index: patch %s: %w", id, err)
+@@ -656,12 +669,12 @@ func (s *Store) UsageByCategory() (map[string]int64, error) {
  }
  
  const selectColumns = `id, parent_id, kind, name, mime_type, file_extension, size,
@@ -264,7 +283,7 @@ index 883f752..dcce876 100644
  	return r, err
  }
  
-@@ -810,6 +818,11 @@ func (s *Store) Query(q Query) ([]Row, int, error) {
+@@ -810,6 +823,11 @@ func (s *Store) Query(q Query) ([]Row, int, error) {
  		key = "size"
  	case "created":
  		key = createdSecond
@@ -276,7 +295,7 @@ index 883f752..dcce876 100644
  	}
  	dir := "DESC"
  	if q.Asc {
-@@ -822,10 +835,16 @@ func (s *Store) Query(q Query) ([]Row, int, error) {
+@@ -822,10 +840,16 @@ func (s *Store) Query(q Query) ([]Row, int, error) {
  	if limit <= 0 || limit > maxLimit {
  		limit = maxLimit
  	}
@@ -295,7 +314,7 @@ index 883f752..dcce876 100644
  	}
  	rows, err := tx.Query("SELECT "+selectColumns+" FROM files"+cond+order, append(args, limit, q.Offset)...)
  	if err != nil {
-@@ -898,7 +917,7 @@ type Search struct {
+@@ -898,7 +922,7 @@ type Search struct {
  	// Under, when non-empty, keeps only rows somewhere below one of these
  	// folders; the folders themselves are not matches.
  	Under  []string
@@ -304,7 +323,7 @@ index 883f752..dcce876 100644
  	Asc    bool
  	Limit  int // clamped to maxLimit; <= 0 means maxLimit
  	Offset int // number of matching rows to skip
-@@ -1049,6 +1068,8 @@ var searchOrder = map[string]string{
+@@ -1049,6 +1073,8 @@ var searchOrder = map[string]string{
  	"created":  "created_time",
  	"size":     "size",
  	"name":     "name_lower",
@@ -313,7 +332,7 @@ index 883f752..dcce876 100644
  }
  
  // Search returns up to Limit live rows matching q and how many match in
-@@ -1082,6 +1103,9 @@ func (s *Store) Search(q Search) ([]Row, int, error) {
+@@ -1082,6 +1108,9 @@ func (s *Store) Search(q Search) ([]Row, int, error) {
  		limit = maxLimit
  	}
  	order := key + " " + dir + ", id"
@@ -324,7 +343,7 @@ index 883f752..dcce876 100644
  	if q.OrderIDs != nil {
  		encoded, err := json.Marshal(q.OrderIDs)
 diff --git a/internal/index/store_test.go b/internal/index/store_test.go
-index cd2a02b..2eca589 100644
+index cd2a02b..ff34fdc 100644
 --- a/internal/index/store_test.go
 +++ b/internal/index/store_test.go
 @@ -52,7 +52,7 @@ func TestUpsertRoundTripsAndOverwrites(t *testing.T) {
@@ -362,6 +381,25 @@ index cd2a02b..2eca589 100644
  	got, _, _ = s.Query(Query{Scope: ScopeTrash})
  	if !sameIDs(ids(got), "f7") {
  		t.Errorf("trash = %v", ids(got))
+@@ -796,3 +808,18 @@ func TestRecentUnreadLifecycle(t *testing.T) {
+ 		t.Fatalf("other store unread = %d, %v", count, err)
+ 	}
+ }
++
++func TestPatchDuration(t *testing.T) {
++	s := openTemp(t)
++	if err := s.Upsert([]Row{file("f1", "", "clip", 1)}); err != nil {
++		t.Fatal(err)
++	}
++	dur := 754.5
++	if err := s.Patch("f1", Patch{Duration: &dur}); err != nil {
++		t.Fatalf("patch: %v", err)
++	}
++	got, _, _ := s.Get("f1")
++	if got.Duration != dur || got.Name != "clip" {
++		t.Errorf("after duration patch = %+v", got)
++	}
++}
 diff --git a/internal/services/aggregate_accounts.go b/internal/services/aggregate_accounts.go
 index d145daf..9dc516d 100644
 --- a/internal/services/aggregate_accounts.go
@@ -393,10 +431,18 @@ index d145daf..9dc516d 100644
  		cmp = strings.Compare(a.ModifiedTime, b.ModifiedTime)
  	}
 diff --git a/internal/services/drive.go b/internal/services/drive.go
-index cdd4ce0..19c285b 100644
+index cdd4ce0..35583ef 100644
 --- a/internal/services/drive.go
 +++ b/internal/services/drive.go
-@@ -147,8 +147,9 @@ type Entry struct {
+@@ -12,6 +12,7 @@ import (
+ 	"net/http"
+ 	"os"
+ 	"path/filepath"
++	"sort"
+ 	"strconv"
+ 	"strings"
+ 	"sync"
+@@ -147,8 +148,9 @@ type Entry struct {
  	// Category groups the entry for filtering and for the fallback icon:
  	// video, image, audio, document, archive or other.
  	Category string `json:"category"`
@@ -408,7 +454,7 @@ index cdd4ce0..19c285b 100644
  	Duration float64 `json:"duration"`
  	// Preview selects the viewer family: image, pdf, text, document, or empty.
  	Preview string `json:"preview"`
-@@ -180,7 +181,7 @@ type ListRequest struct {
+@@ -180,7 +182,7 @@ type ListRequest struct {
  	ParentID string `json:"parentId"` // View == "all"; "" is the root
  	Query    string `json:"query"`    // View == "search" (required) | "files" | "recent"
  	Category string `json:"category"` // "all" | "video" | "image" | "document" | "audio" | "other"
@@ -417,7 +463,102 @@ index cdd4ce0..19c285b 100644
  	Asc      bool   `json:"asc"`
  	// Offset pages an indexed listing; PageToken pages a live one.
  	Offset    int    `json:"offset"`
-@@ -1880,6 +1881,7 @@ func toRow(f drive.File) index.Row {
+@@ -706,13 +708,90 @@ func (d *DriveService) List(req ListRequest) (ListPage, error) {
+ 	if err != nil {
+ 		return ListPage{}, err
+ 	}
++	var page ListPage
+ 	if idx := s.index(); idx != nil && idx.syncer.Ready() {
+-		return listIndexed(idx.store, req)
+-	}
+-	if req.View == "recent" {
++		page, err = listIndexed(idx.store, req)
++	} else if req.View == "recent" {
+ 		return ListPage{}, errIndexNotReady
++	} else {
++		page, err = d.listLive(s, req)
++	}
++	if err != nil {
++		return page, err
++	}
++	d.fillDurations(s, page.Entries)
++	if req.Sort == "duration" {
++		sortByDuration(page.Entries, req.Asc)
++	}
++	return page, nil
++}
++
++// fillDurations backfills runtimes the listing omitted. Some video rows
++// carry no params.duration (newly saved files especially), yet the play
++// read reports the runtime in its media variants, so one batch read per
++// page fills the column and the index; the next listing then sorts by the
++// stored value. Best effort: any failure leaves the page as listed.
++func (d *DriveService) fillDurations(s *accountSession, entries []Entry) {
++	var ids []string
++	for _, e := range entries {
++		if !e.Folder && e.Duration == 0 && (e.Category == "video" || e.Category == "audio") {
++			ids = append(ids, e.ID)
++		}
++	}
++	if len(ids) == 0 {
++		return
++	}
++	filled := map[string]float64{}
++	for start := 0; start < len(ids); start += 100 {
++		chunk := ids[start:min(start+100, len(ids))]
++		files, err := callIn(d, s, func(ctx context.Context, client *drive.Client) ([]drive.File, error) {
++			return client.BatchGetFiles(ctx, chunk, drive.GetFileParams{Usage: drive.UsagePlay})
++		})
++		if err != nil {
++			d.log.Warn("drive: duration backfill failed", "error", err)
++			return
++		}
++		for _, f := range files {
++			if dur := fileDuration(f); dur > 0 {
++				filled[f.ID] = dur
++			}
++		}
++	}
++	if len(filled) == 0 {
++		return
++	}
++	for i := range entries {
++		if dur, ok := filled[entries[i].ID]; ok {
++			entries[i].Duration = dur
++		}
+ 	}
+-	return d.listLive(s, req)
++	if idx := s.index(); idx != nil && idx.store != nil {
++		for id, dur := range filled {
++			d.indexErr(idx.store.Patch(id, index.Patch{Duration: &dur}))
++		}
++	}
++}
++
++// sortByDuration orders one page the way the index query does: folders
++// first, unknown runtimes last in both directions, name breaks ties. It
++// runs after fillDurations so a just-filled row takes its place at once.
++func sortByDuration(entries []Entry, asc bool) {
++	sort.SliceStable(entries, func(i, j int) bool {
++		a, b := entries[i], entries[j]
++		if a.Folder != b.Folder {
++			return a.Folder
++		}
++		if (a.Duration == 0) != (b.Duration == 0) {
++			return b.Duration == 0
++		}
++		if a.Duration != b.Duration {
++			if asc {
++				return a.Duration < b.Duration
++			}
++			return a.Duration > b.Duration
++		}
++		return a.Name < b.Name
++	})
+ }
+ 
+ func listIndexed(store *index.Store, req ListRequest) (ListPage, error) {
+@@ -1880,6 +1959,7 @@ func toRow(f drive.File) index.Row {
  		Hash:          f.Hash,
  		FolderType:    f.FolderType,
  		Category:      categoryOf(f),
@@ -425,7 +566,7 @@ index cdd4ce0..19c285b 100644
  	}
  }
  
-@@ -1887,7 +1889,7 @@ func toRow(f drive.File) index.Row {
+@@ -1887,7 +1967,7 @@ func toRow(f drive.File) index.Row {
  // same toEntry as a server one and playability, preview and category are
  // decided in one place.
  func rowToFile(r index.Row) drive.File {
@@ -434,7 +575,7 @@ index cdd4ce0..19c285b 100644
  		ID:            r.ID,
  		ParentID:      r.ParentID,
  		Kind:          r.Kind,
-@@ -1905,6 +1907,10 @@ func rowToFile(r index.Row) drive.File {
+@@ -1905,6 +1985,10 @@ func rowToFile(r index.Row) drive.File {
  		Hash:          r.Hash,
  		FolderType:    r.FolderType,
  	}
@@ -445,7 +586,7 @@ index cdd4ce0..19c285b 100644
  }
  
  func toEntry(f drive.File) Entry {
-@@ -1924,12 +1930,22 @@ func toEntry(f drive.File) Entry {
+@@ -1924,12 +2008,22 @@ func toEntry(f drive.File) Entry {
  		Trashed:      f.Trashed,
  		Phase:        f.Phase,
  		Category:     categoryOf(f),
@@ -469,3 +610,28 @@ index cdd4ce0..19c285b 100644
  // mediaDuration returns the runtime the server reported, or zero when the
  // response carried no media variants — a listing without usage=PLAY does not.
  func mediaDuration(f drive.File) float64 {
+diff --git a/internal/services/drive_test.go b/internal/services/drive_test.go
+index 1e777bd..5e4ba4d 100644
+--- a/internal/services/drive_test.go
++++ b/internal/services/drive_test.go
+@@ -898,3 +898,20 @@ func TestDeadSessionEnds(t *testing.T) {
+ 		})
+ 	}
+ }
++
++func TestSortByDurationUnknownLast(t *testing.T) {
++	entries := []Entry{
++		{Name: "unknown", Category: "video"},
++		{Name: "short", Category: "video", Duration: 60},
++		{Name: "dir", Folder: true},
++		{Name: "long", Category: "video", Duration: 3600},
++	}
++	sortByDuration(entries, false)
++	if got := []string{entries[0].Name, entries[1].Name, entries[2].Name, entries[3].Name}; !slices.Equal(got, []string{"dir", "long", "short", "unknown"}) {
++		t.Errorf("desc = %v", got)
++	}
++	sortByDuration(entries, true)
++	if got := []string{entries[0].Name, entries[1].Name, entries[2].Name, entries[3].Name}; !slices.Equal(got, []string{"dir", "short", "long", "unknown"}) {
++		t.Errorf("asc = %v", got)
++	}
++}
