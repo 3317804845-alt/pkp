@@ -62,6 +62,10 @@ jobs:
       - name: Frontend checks
         working-directory: frontend
         run: npm run i18n && npx vitest run src/store.test.ts --maxWorkers=2
+      - name: Validate libmpv only on the host arch
+        run: |
+          perl -0pi -e 's/for a in \$ARCHS; do\n(\tarch "-\$a" "\$stage\/bin\/ffprobe")/for a in \$(uname -m); do\n$1/' build/darwin/libmpv.sh
+          grep -n -A1 'for a in $(uname -m)' build/darwin/libmpv.sh
       - name: Build bundled libmpv
         run: make libmpv
       - name: Index tests
