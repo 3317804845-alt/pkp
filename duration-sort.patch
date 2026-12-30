@@ -534,7 +534,7 @@ index d145daf..9dc516d 100644
  		cmp = strings.Compare(a.ModifiedTime, b.ModifiedTime)
  	}
 diff --git a/internal/services/drive.go b/internal/services/drive.go
-index cdd4ce0..3851b4e 100644
+index cdd4ce0..ad90926 100644
 --- a/internal/services/drive.go
 +++ b/internal/services/drive.go
 @@ -12,6 +12,7 @@ import (
@@ -566,7 +566,7 @@ index cdd4ce0..3851b4e 100644
  	Asc      bool   `json:"asc"`
  	// Offset pages an indexed listing; PageToken pages a live one.
  	Offset    int    `json:"offset"`
-@@ -706,13 +708,90 @@ func (d *DriveService) List(req ListRequest) (ListPage, error) {
+@@ -706,13 +708,122 @@ func (d *DriveService) List(req ListRequest) (ListPage, error) {
  	if err != nil {
  		return ListPage{}, err
  	}
@@ -575,6 +575,9 @@ index cdd4ce0..3851b4e 100644
 -		return listIndexed(idx.store, req)
 -	}
 -	if req.View == "recent" {
++		if req.Sort == "duration" {
++			d.backfillScopeDurations(s, idx.store, req)
++		}
 +		page, err = listIndexed(idx.store, req)
 +	} else if req.View == "recent" {
  		return ListPage{}, errIndexNotReady
@@ -587,8 +590,7 @@ index cdd4ce0..3851b4e 100644
 +	d.fillDurations(s, page.Entries)
 +	if req.Sort == "duration" {
 +		sortByDuration(page.Entries, req.Asc)
- 	}
--	return d.listLive(s, req)
++	}
 +	return page, nil
 +}
 +
@@ -615,7 +617,7 @@ index cdd4ce0..3851b4e 100644
 +		})
 +		if err != nil {
 +			d.log.Warn("drive: duration backfill failed", "error", err)
-+			return
++			break
 +		}
 +		for _, f := range files {
 +			if dur := fileDuration(f); dur > 0 {
@@ -635,6 +637,36 @@ index cdd4ce0..3851b4e 100644
 +		for id, dur := range filled {
 +			d.indexErr(idx.store.Patch(id, index.Patch{Duration: &dur}))
 +		}
+ 	}
+-	return d.listLive(s, req)
++}
++
++// backfillScopeDurations fills every missing runtime in the requested
++// scope before a duration-sorted page is read. Rows indexed before the
++// duration column existed all read 0, so filling only the page on screen
++// would sort each page within itself and never the folder as a whole.
++// Bounded so a whole-drive sort cannot turn into an unbounded scan; the
++// filled values persist, so later sorts start from them.
++func (d *DriveService) backfillScopeDurations(s *accountSession, store *index.Store, req ListRequest) {
++	var missing []Entry
++	for offset := 0; len(missing) < 10000; offset += listPageSize {
++		scan := req
++		scan.Offset = offset
++		page, err := listIndexed(store, scan)
++		if err != nil || len(page.Entries) == 0 {
++			break
++		}
++		for _, e := range page.Entries {
++			if !e.Folder && e.Duration == 0 && (e.Category == "video" || e.Category == "audio") {
++				missing = append(missing, e)
++			}
++		}
++		if offset+len(page.Entries) >= page.Total {
++			break
++		}
++	}
++	if len(missing) > 0 {
++		d.fillDurations(s, missing)
 +	}
 +}
 +
@@ -661,7 +693,7 @@ index cdd4ce0..3851b4e 100644
  }
  
  func listIndexed(store *index.Store, req ListRequest) (ListPage, error) {
-@@ -820,6 +899,10 @@ func (d *DriveService) listLive(s *accountSession, req ListRequest) (ListPage, e
+@@ -820,6 +931,10 @@ func (d *DriveService) listLive(s *accountSession, req ListRequest) (ListPage, e
  	}
  
  	page := ListPage{Entries: []Entry{}, Total: -1, Live: true}
@@ -672,7 +704,7 @@ index cdd4ce0..3851b4e 100644
  	// A whole-tree page may hold only folders, which the file view drops:
  	// read on (a few pages at most) rather than answer with nothing.
  	for reads := 0; ; reads++ {
-@@ -837,7 +920,14 @@ func (d *DriveService) listLive(s *accountSession, req ListRequest) (ListPage, e
+@@ -837,7 +952,14 @@ func (d *DriveService) listLive(s *accountSession, req ListRequest) (ListPage, e
  			page.Entries = append(page.Entries, entry)
  		}
  		page.NextPageToken = list.NextPageToken
@@ -688,7 +720,7 @@ index cdd4ce0..3851b4e 100644
  			return page, nil
  		}
  		params.PageToken = list.NextPageToken
-@@ -1880,6 +1970,7 @@ func toRow(f drive.File) index.Row {
+@@ -1880,6 +2002,7 @@ func toRow(f drive.File) index.Row {
  		Hash:          f.Hash,
  		FolderType:    f.FolderType,
  		Category:      categoryOf(f),
@@ -696,7 +728,7 @@ index cdd4ce0..3851b4e 100644
  	}
  }
  
-@@ -1887,7 +1978,7 @@ func toRow(f drive.File) index.Row {
+@@ -1887,7 +2010,7 @@ func toRow(f drive.File) index.Row {
  // same toEntry as a server one and playability, preview and category are
  // decided in one place.
  func rowToFile(r index.Row) drive.File {
@@ -705,7 +737,7 @@ index cdd4ce0..3851b4e 100644
  		ID:            r.ID,
  		ParentID:      r.ParentID,
  		Kind:          r.Kind,
-@@ -1905,6 +1996,10 @@ func rowToFile(r index.Row) drive.File {
+@@ -1905,6 +2028,10 @@ func rowToFile(r index.Row) drive.File {
  		Hash:          r.Hash,
  		FolderType:    r.FolderType,
  	}
@@ -716,7 +748,7 @@ index cdd4ce0..3851b4e 100644
  }
  
  func toEntry(f drive.File) Entry {
-@@ -1924,12 +2019,22 @@ func toEntry(f drive.File) Entry {
+@@ -1924,12 +2051,22 @@ func toEntry(f drive.File) Entry {
  		Trashed:      f.Trashed,
  		Phase:        f.Phase,
  		Category:     categoryOf(f),
@@ -741,7 +773,7 @@ index cdd4ce0..3851b4e 100644
  // response carried no media variants — a listing without usage=PLAY does not.
  func mediaDuration(f drive.File) float64 {
 diff --git a/internal/services/drive_test.go b/internal/services/drive_test.go
-index 1e777bd..cd4b4bc 100644
+index 1e777bd..a95c728 100644
 --- a/internal/services/drive_test.go
 +++ b/internal/services/drive_test.go
 @@ -164,7 +164,7 @@ func TestFilesViewLiveWalksTheTreeWithoutFolders(t *testing.T) {
@@ -762,7 +794,7 @@ index 1e777bd..cd4b4bc 100644
  		{ID: "doc", ParentID: "", Kind: drive.KindFile, Name: "notes.txt", Category: "document", ModifiedTime: "2026-01-03T00:00:00Z"},
  	}
  	if err := s.store.Upsert(rows); err != nil {
-@@ -898,3 +898,53 @@ func TestDeadSessionEnds(t *testing.T) {
+@@ -898,3 +898,94 @@ func TestDeadSessionEnds(t *testing.T) {
  		})
  	}
  }
@@ -814,5 +846,46 @@ index 1e777bd..cd4b4bc 100644
 +		if page.Entries[i].ID != id {
 +			t.Errorf("entry %d = %s, want %s (sorted across pages)", i, page.Entries[i].ID, id)
 +		}
++	}
++}
++
++func TestIndexedDurationSortBackfillsWholeFolder(t *testing.T) {
++	svc := newDriveService(t, func(w http.ResponseWriter, r *http.Request) {
++		if authAndTokenRoutes(w, r) {
++			return
++		}
++		if r.URL.Path != "/drive/v1/files:batchGet" {
++			t.Errorf("unexpected request: %s", r.URL)
++			io.WriteString(w, `{"files":[]}`)
++			return
++		}
++		var files []string
++		for _, id := range r.URL.Query()["ids"] {
++			var n int
++			fmt.Sscanf(id, "v%d", &n)
++			files = append(files, fmt.Sprintf(`{"kind":"drive#file","id":%q,"name":%q,"mime_type":"video/mp4","phase":"PHASE_TYPE_COMPLETE","params":{"duration":"%d"}}`, id, id+".mp4", n+1))
++		}
++		fmt.Fprintf(w, `{"files":[%s]}`, strings.Join(files, ","))
++	})
++	rows := make([]index.Row, 250)
++	for i := range rows {
++		rows[i] = index.Row{ID: fmt.Sprintf("v%03d", i), ParentID: "dir", Kind: drive.KindFile,
++			Name: fmt.Sprintf("v%03d.mp4", i), MimeType: "video/mp4", Category: "video",
++			Phase: drive.PhaseComplete, ModifiedTime: "2026-01-01T00:00:00Z"}
++	}
++	fillIndex(t, svc, rows)
++	page, err := svc.List(ListRequest{View: "all", ParentID: "dir", Sort: "duration"})
++	if err != nil {
++		t.Fatalf("list: %v", err)
++	}
++	if page.Total != 250 || len(page.Entries) != listPageSize {
++		t.Fatalf("page total=%d entries=%d", page.Total, len(page.Entries))
++	}
++	// The longest video sits past the first indexed page; it must lead.
++	if page.Entries[0].ID != "v249" || page.Entries[0].Duration != 250 {
++		t.Errorf("first entry = %+v, want v249 at 250s", page.Entries[0])
++	}
++	if page.Entries[listPageSize-1].ID != "v050" {
++		t.Errorf("last of page = %s, want v050", page.Entries[listPageSize-1].ID)
 +	}
 +}
