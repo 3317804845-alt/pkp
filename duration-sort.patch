@@ -164,12 +164,16 @@ index 2ad317a..8f405a9 100644
  		}
  		out = append(out, r)
 diff --git a/internal/index/store.go b/internal/index/store.go
-index 883f752..df43d7d 100644
+index 883f752..38f9610 100644
 --- a/internal/index/store.go
 +++ b/internal/index/store.go
-@@ -20,11 +20,13 @@ import (
+@@ -18,13 +18,16 @@ import (
+ )
+ 
  // schemaVersion is stored under the "schema" meta key. A mismatch on Open
- // drops the files table: there is no migration path, only a re-walk.
+-// drops the files table: there is no migration path, only a re-walk.
++// drops the files table and re-walks, except 3 -> 4, which only adds the
++// duration column and keeps the rows (see Open).
  // 3: starred is read from the STAR system tag; older walks stored false.
 +// 4: duration (seconds, from params.duration) is stored so the file
 +// list can sort by video runtime; older walks never kept it.
@@ -182,7 +186,7 @@ index 883f752..df43d7d 100644
  
  // Meta keys. The walk state lives here so the index file is self-describing.
  const (
-@@ -58,6 +60,10 @@ type Row struct {
+@@ -58,6 +61,10 @@ type Row struct {
  	Hash, FolderType                                string
  	// Category is services.categoryOf(file), stored so the chips filter in SQL.
  	Category string
@@ -193,7 +197,7 @@ index 883f752..df43d7d 100644
  }
  
  // Patch is a partial update; nil fields are left alone. Trashed applies to
-@@ -69,6 +75,7 @@ type Patch struct {
+@@ -69,6 +76,7 @@ type Patch struct {
  	ParentID *string
  	Starred  *bool
  	Trashed  *bool
@@ -201,7 +205,7 @@ index 883f752..df43d7d 100644
  }
  
  // Crumb is one ancestor on a Path.
-@@ -91,7 +98,7 @@ type Query struct {
+@@ -91,7 +99,7 @@ type Query struct {
  	ParentID string // ScopeFolder only; "" = root
  	Needle   string // ScopeSearch (required) and ScopeFiles; case-insensitive substring of the name
  	Category string // "" | "video" | "image" | "document" | "audio" | "other" (every file none of the others takes; folders count here in ScopeFolder)
@@ -210,7 +214,7 @@ index 883f752..df43d7d 100644
  	Asc      bool
  	Offset   int
  	Limit    int // clamped to maxLimit; <= 0 means maxLimit
-@@ -117,7 +124,7 @@ CREATE TABLE IF NOT EXISTS files (
+@@ -117,7 +125,7 @@ CREATE TABLE IF NOT EXISTS files (
    starred INTEGER NOT NULL, trashed INTEGER NOT NULL, delete_time TEXT NOT NULL, phase TEXT NOT NULL,
    created_time TEXT NOT NULL, modified_time TEXT NOT NULL,
    thumbnail_link TEXT NOT NULL, hash TEXT NOT NULL, folder_type TEXT NOT NULL,
@@ -219,7 +223,7 @@ index 883f752..df43d7d 100644
  );
  CREATE INDEX IF NOT EXISTS files_parent ON files(parent_id, trashed, kind);
  CREATE INDEX IF NOT EXISTS files_starred ON files(starred) WHERE starred = 1;
-@@ -126,6 +133,7 @@ CREATE INDEX IF NOT EXISTS files_name ON files(name_lower);
+@@ -126,6 +134,7 @@ CREATE INDEX IF NOT EXISTS files_name ON files(name_lower);
  CREATE INDEX IF NOT EXISTS files_modified ON files(modified_time, id);
  CREATE INDEX IF NOT EXISTS files_created ON files(` + createdSecond + ` DESC, ` + createdFraction + ` DESC, id) WHERE trashed = 0;
  CREATE INDEX IF NOT EXISTS files_size ON files(size, id);
@@ -227,7 +231,55 @@ index 883f752..df43d7d 100644
  CREATE INDEX IF NOT EXISTS files_library ON files(id) WHERE trashed = 0 AND kind != 'drive#folder' AND category = 'video' AND phase = 'PHASE_TYPE_COMPLETE';
  CREATE TABLE IF NOT EXISTS walk_seen (id TEXT PRIMARY KEY) WITHOUT ROWID;
  CREATE TABLE IF NOT EXISTS rebuild_baseline (id TEXT PRIMARY KEY) WITHOUT ROWID;
-@@ -239,8 +247,8 @@ func (s *Store) SetMeta(key, value string) error {
+@@ -159,7 +168,10 @@ func Open(path string) (*Store, error) {
+ 			return nil, fmt.Errorf("index: %s: %w", pragma, err)
+ 		}
+ 	}
+-	if _, err := db.Exec(schema); err != nil {
++	// The meta table first: the stored schema decides how files is
++	// migrated, and the full schema cannot run against an older files
++	// table (its duration index names a column schema 3 does not have).
++	if _, err := db.Exec("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"); err != nil {
+ 		db.Close()
+ 		return nil, fmt.Errorf("index: schema: %w", err)
+ 	}
+@@ -168,18 +180,29 @@ func Open(path string) (*Store, error) {
+ 		db.Close()
+ 		return nil, err
+ 	}
+-	if stored != "" && stored != schemaVersion {
++	if stored == "3" {
++		// Schema 4 only adds duration. Adding the column keeps every row
++		// and the completed-walk mark, so listings and duplicate scans
++		// keep working; runtimes backfill from listings and detail reads.
++		slog.Info("index: migrating schema 3 to 4, keeping rows")
++		if _, err := db.Exec("ALTER TABLE files ADD COLUMN duration REAL NOT NULL DEFAULT 0"); err != nil {
++			db.Close()
++			return nil, fmt.Errorf("index: migrate schema: %w", err)
++		}
++	} else if stored != "" && stored != schemaVersion {
+ 		slog.Info("index: schema changed, re-walking", "stored", stored, "current", schemaVersion)
+ 		// Drop rather than empty the table: a schema bump usually means the
+ 		// column set moved, and CREATE TABLE IF NOT EXISTS would keep the old.
+-		if _, err := db.Exec("DROP TABLE files"); err != nil {
++		if _, err := db.Exec("DROP TABLE IF EXISTS files"); err != nil {
+ 			db.Close()
+ 			return nil, fmt.Errorf("index: drop stale schema: %w", err)
+ 		}
+-		if _, err := db.Exec(schema); err != nil {
+-			db.Close()
+-			return nil, fmt.Errorf("index: schema: %w", err)
+-		}
++	}
++	if _, err := db.Exec(schema); err != nil {
++		db.Close()
++		return nil, fmt.Errorf("index: schema: %w", err)
++	}
++	if stored != "" && stored != schemaVersion && stored != "3" {
+ 		if err := s.Clear(); err != nil {
+ 			db.Close()
+ 			return nil, err
+@@ -239,8 +262,8 @@ func (s *Store) SetMeta(key, value string) error {
  
  const upsertSQL = `INSERT INTO files(
    id, parent_id, kind, name, name_lower, mime_type, file_extension, size,
@@ -238,7 +290,7 @@ index 883f752..df43d7d 100644
  ON CONFLICT(id) DO UPDATE SET
    parent_id = excluded.parent_id, kind = excluded.kind, name = excluded.name,
    name_lower = excluded.name_lower, mime_type = excluded.mime_type,
-@@ -248,7 +256,8 @@ ON CONFLICT(id) DO UPDATE SET
+@@ -248,7 +271,8 @@ ON CONFLICT(id) DO UPDATE SET
    starred = excluded.starred, trashed = excluded.trashed, delete_time = excluded.delete_time, phase = excluded.phase,
    created_time = excluded.created_time, modified_time = excluded.modified_time,
    thumbnail_link = excluded.thumbnail_link, hash = excluded.hash,
@@ -248,7 +300,7 @@ index 883f752..df43d7d 100644
  
  // Upsert writes rows in one transaction, replacing every column of an
  // existing id.
-@@ -296,7 +305,7 @@ func (s *Store) upsert(rows []Row, seen bool) error {
+@@ -296,7 +320,7 @@ func (s *Store) upsert(rows []Row, seen bool) error {
  		}
  		if _, err := stmt.Exec(
  			r.ID, r.ParentID, r.Kind, r.Name, strings.ToLower(r.Name), r.MimeType, r.FileExtension, r.Size,
@@ -257,7 +309,7 @@ index 883f752..df43d7d 100644
  		); err != nil {
  			return fmt.Errorf("index: upsert %s: %w", r.ID, err)
  		}
-@@ -349,6 +358,10 @@ func (s *Store) Patch(id string, p Patch) error {
+@@ -349,6 +373,10 @@ func (s *Store) Patch(id string, p Patch) error {
  		sets = append(sets, "starred = ?")
  		args = append(args, *p.Starred)
  	}
@@ -268,7 +320,7 @@ index 883f752..df43d7d 100644
  	if len(sets) > 0 {
  		if _, err := s.db.Exec("UPDATE files SET "+strings.Join(sets, ", ")+" WHERE id = ?", append(args, id)...); err != nil {
  			return fmt.Errorf("index: patch %s: %w", id, err)
-@@ -656,12 +669,12 @@ func (s *Store) UsageByCategory() (map[string]int64, error) {
+@@ -656,12 +684,12 @@ func (s *Store) UsageByCategory() (map[string]int64, error) {
  }
  
  const selectColumns = `id, parent_id, kind, name, mime_type, file_extension, size,
@@ -283,7 +335,7 @@ index 883f752..df43d7d 100644
  	return r, err
  }
  
-@@ -810,6 +823,11 @@ func (s *Store) Query(q Query) ([]Row, int, error) {
+@@ -810,6 +838,11 @@ func (s *Store) Query(q Query) ([]Row, int, error) {
  		key = "size"
  	case "created":
  		key = createdSecond
@@ -295,7 +347,7 @@ index 883f752..df43d7d 100644
  	}
  	dir := "DESC"
  	if q.Asc {
-@@ -822,10 +840,16 @@ func (s *Store) Query(q Query) ([]Row, int, error) {
+@@ -822,10 +855,16 @@ func (s *Store) Query(q Query) ([]Row, int, error) {
  	if limit <= 0 || limit > maxLimit {
  		limit = maxLimit
  	}
@@ -314,7 +366,7 @@ index 883f752..df43d7d 100644
  	}
  	rows, err := tx.Query("SELECT "+selectColumns+" FROM files"+cond+order, append(args, limit, q.Offset)...)
  	if err != nil {
-@@ -898,7 +922,7 @@ type Search struct {
+@@ -898,7 +937,7 @@ type Search struct {
  	// Under, when non-empty, keeps only rows somewhere below one of these
  	// folders; the folders themselves are not matches.
  	Under  []string
@@ -323,7 +375,7 @@ index 883f752..df43d7d 100644
  	Asc    bool
  	Limit  int // clamped to maxLimit; <= 0 means maxLimit
  	Offset int // number of matching rows to skip
-@@ -1049,6 +1073,8 @@ var searchOrder = map[string]string{
+@@ -1049,6 +1088,8 @@ var searchOrder = map[string]string{
  	"created":  "created_time",
  	"size":     "size",
  	"name":     "name_lower",
@@ -332,7 +384,7 @@ index 883f752..df43d7d 100644
  }
  
  // Search returns up to Limit live rows matching q and how many match in
-@@ -1082,6 +1108,9 @@ func (s *Store) Search(q Search) ([]Row, int, error) {
+@@ -1082,6 +1123,9 @@ func (s *Store) Search(q Search) ([]Row, int, error) {
  		limit = maxLimit
  	}
  	order := key + " " + dir + ", id"
@@ -343,10 +395,18 @@ index 883f752..df43d7d 100644
  	if q.OrderIDs != nil {
  		encoded, err := json.Marshal(q.OrderIDs)
 diff --git a/internal/index/store_test.go b/internal/index/store_test.go
-index cd2a02b..ff34fdc 100644
+index cd2a02b..6b662c4 100644
 --- a/internal/index/store_test.go
 +++ b/internal/index/store_test.go
-@@ -52,7 +52,7 @@ func TestUpsertRoundTripsAndOverwrites(t *testing.T) {
+@@ -1,6 +1,7 @@
+ package index
+ 
+ import (
++	"database/sql"
+ 	"fmt"
+ 	"path/filepath"
+ 	"slices"
+@@ -52,7 +53,7 @@ func TestUpsertRoundTripsAndOverwrites(t *testing.T) {
  	s := openTemp(t)
  	row := Row{ID: "f1", ParentID: "p", Kind: "drive#file", Name: "A.MKV", MimeType: "video/x-matroska",
  		FileExtension: ".mkv", Size: 42, Starred: true, Phase: "PHASE_TYPE_COMPLETE", CreatedTime: "c",
@@ -355,7 +415,7 @@ index cd2a02b..ff34fdc 100644
  	if err := s.Upsert([]Row{row}); err != nil {
  		t.Fatalf("upsert: %v", err)
  	}
-@@ -151,6 +151,9 @@ func TestQueryFolderOrdersFoldersFirstAndPaginates(t *testing.T) {
+@@ -151,6 +152,9 @@ func TestQueryFolderOrdersFoldersFirstAndPaginates(t *testing.T) {
  		folder("d5", "", "aaa"),
  		file("f6", "other", "elsewhere", 1),
  	}
@@ -365,7 +425,7 @@ index cd2a02b..ff34fdc 100644
  	trashed := file("f7", "", "gone", 5)
  	trashed.Trashed = true
  	rows = append(rows, trashed)
-@@ -183,6 +186,15 @@ func TestQueryFolderOrdersFoldersFirstAndPaginates(t *testing.T) {
+@@ -183,6 +187,15 @@ func TestQueryFolderOrdersFoldersFirstAndPaginates(t *testing.T) {
  		t.Errorf("video modified desc = %v", ids(got))
  	}
  
@@ -381,7 +441,7 @@ index cd2a02b..ff34fdc 100644
  	got, _, _ = s.Query(Query{Scope: ScopeTrash})
  	if !sameIDs(ids(got), "f7") {
  		t.Errorf("trash = %v", ids(got))
-@@ -796,3 +808,18 @@ func TestRecentUnreadLifecycle(t *testing.T) {
+@@ -796,3 +809,61 @@ func TestRecentUnreadLifecycle(t *testing.T) {
  		t.Fatalf("other store unread = %d, %v", count, err)
  	}
  }
@@ -398,6 +458,49 @@ index cd2a02b..ff34fdc 100644
 +	got, _, _ := s.Get("f1")
 +	if got.Duration != dur || got.Name != "clip" {
 +		t.Errorf("after duration patch = %+v", got)
++	}
++}
++
++func TestOpenMigratesSchema3KeepingRowsAndReady(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "index.sqlite")
++	db, err := sql.Open("sqlite", path)
++	if err != nil {
++		t.Fatal(err)
++	}
++	// The schema 3 files table: same columns as schema 4 minus duration.
++	if _, err := db.Exec(`
++CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
++INSERT INTO meta(key, value) VALUES ('schema', '3'), ('full_at', '2026-12-28T00:00:00Z'), ('reader_categories', '1');
++CREATE TABLE files (
++  id TEXT PRIMARY KEY, parent_id TEXT NOT NULL, kind TEXT NOT NULL,
++  name TEXT NOT NULL, name_lower TEXT NOT NULL,
++  mime_type TEXT NOT NULL, file_extension TEXT NOT NULL, size INTEGER NOT NULL,
++  starred INTEGER NOT NULL, trashed INTEGER NOT NULL, delete_time TEXT NOT NULL, phase TEXT NOT NULL,
++  created_time TEXT NOT NULL, modified_time TEXT NOT NULL,
++  thumbnail_link TEXT NOT NULL, hash TEXT NOT NULL, folder_type TEXT NOT NULL,
++  category TEXT NOT NULL
++);
++INSERT INTO files VALUES ('f1', '', 'drive#file', 'clip.mp4', 'clip.mp4', 'video/mp4', 'mp4', 10,
++  0, 0, '', 'PHASE_TYPE_COMPLETE', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '', 'abc', '', 'video');
++`); err != nil {
++		t.Fatal(err)
++	}
++	db.Close()
++
++	s, err := Open(path)
++	if err != nil {
++		t.Fatalf("open schema 3 index: %v", err)
++	}
++	defer s.Close()
++	row, found, err := s.Get("f1")
++	if err != nil || !found || row.Name != "clip.mp4" || row.Duration != 0 {
++		t.Errorf("migrated row = %+v found=%v err=%v", row, found, err)
++	}
++	if at, _ := s.Meta(MetaFullAt); at != "2026-12-28T00:00:00Z" {
++		t.Errorf("full_at = %q, want preserved so the index stays ready", at)
++	}
++	if v, _ := s.Meta(MetaSchema); v != schemaVersion {
++		t.Errorf("schema = %q, want %q", v, schemaVersion)
 +	}
 +}
 diff --git a/internal/services/aggregate_accounts.go b/internal/services/aggregate_accounts.go
@@ -431,7 +534,7 @@ index d145daf..9dc516d 100644
  		cmp = strings.Compare(a.ModifiedTime, b.ModifiedTime)
  	}
 diff --git a/internal/services/drive.go b/internal/services/drive.go
-index cdd4ce0..35583ef 100644
+index cdd4ce0..3851b4e 100644
 --- a/internal/services/drive.go
 +++ b/internal/services/drive.go
 @@ -12,6 +12,7 @@ import (
@@ -484,7 +587,8 @@ index cdd4ce0..35583ef 100644
 +	d.fillDurations(s, page.Entries)
 +	if req.Sort == "duration" {
 +		sortByDuration(page.Entries, req.Asc)
-+	}
+ 	}
+-	return d.listLive(s, req)
 +	return page, nil
 +}
 +
@@ -526,8 +630,7 @@ index cdd4ce0..35583ef 100644
 +		if dur, ok := filled[entries[i].ID]; ok {
 +			entries[i].Duration = dur
 +		}
- 	}
--	return d.listLive(s, req)
++	}
 +	if idx := s.index(); idx != nil && idx.store != nil {
 +		for id, dur := range filled {
 +			d.indexErr(idx.store.Patch(id, index.Patch{Duration: &dur}))
@@ -558,7 +661,34 @@ index cdd4ce0..35583ef 100644
  }
  
  func listIndexed(store *index.Store, req ListRequest) (ListPage, error) {
-@@ -1880,6 +1959,7 @@ func toRow(f drive.File) index.Row {
+@@ -820,6 +899,10 @@ func (d *DriveService) listLive(s *accountSession, req ListRequest) (ListPage, e
+ 	}
+ 
+ 	page := ListPage{Entries: []Entry{}, Total: -1, Live: true}
++	// A duration sort has no server order, so one live page would sort
++	// only its first 100 rows: read the whole listing (bounded) and let
++	// List order it. Other sorts keep the server's paging.
++	durationSort := req.Sort == "duration"
+ 	// A whole-tree page may hold only folders, which the file view drops:
+ 	// read on (a few pages at most) rather than answer with nothing.
+ 	for reads := 0; ; reads++ {
+@@ -837,7 +920,14 @@ func (d *DriveService) listLive(s *accountSession, req ListRequest) (ListPage, e
+ 			page.Entries = append(page.Entries, entry)
+ 		}
+ 		page.NextPageToken = list.NextPageToken
+-		if len(page.Entries) > 0 || list.NextPageToken == "" || req.View != "files" || reads >= 4 {
++		if list.NextPageToken == "" {
++			return page, nil
++		}
++		if durationSort && len(page.Entries) < 10000 {
++			params.PageToken = list.NextPageToken
++			continue
++		}
++		if len(page.Entries) > 0 || req.View != "files" || reads >= 4 {
+ 			return page, nil
+ 		}
+ 		params.PageToken = list.NextPageToken
+@@ -1880,6 +1970,7 @@ func toRow(f drive.File) index.Row {
  		Hash:          f.Hash,
  		FolderType:    f.FolderType,
  		Category:      categoryOf(f),
@@ -566,7 +696,7 @@ index cdd4ce0..35583ef 100644
  	}
  }
  
-@@ -1887,7 +1967,7 @@ func toRow(f drive.File) index.Row {
+@@ -1887,7 +1978,7 @@ func toRow(f drive.File) index.Row {
  // same toEntry as a server one and playability, preview and category are
  // decided in one place.
  func rowToFile(r index.Row) drive.File {
@@ -575,7 +705,7 @@ index cdd4ce0..35583ef 100644
  		ID:            r.ID,
  		ParentID:      r.ParentID,
  		Kind:          r.Kind,
-@@ -1905,6 +1985,10 @@ func rowToFile(r index.Row) drive.File {
+@@ -1905,6 +1996,10 @@ func rowToFile(r index.Row) drive.File {
  		Hash:          r.Hash,
  		FolderType:    r.FolderType,
  	}
@@ -586,7 +716,7 @@ index cdd4ce0..35583ef 100644
  }
  
  func toEntry(f drive.File) Entry {
-@@ -1924,12 +2008,22 @@ func toEntry(f drive.File) Entry {
+@@ -1924,12 +2019,22 @@ func toEntry(f drive.File) Entry {
  		Trashed:      f.Trashed,
  		Phase:        f.Phase,
  		Category:     categoryOf(f),
@@ -611,10 +741,10 @@ index cdd4ce0..35583ef 100644
  // response carried no media variants — a listing without usage=PLAY does not.
  func mediaDuration(f drive.File) float64 {
 diff --git a/internal/services/drive_test.go b/internal/services/drive_test.go
-index 1e777bd..5e4ba4d 100644
+index 1e777bd..f418dda 100644
 --- a/internal/services/drive_test.go
 +++ b/internal/services/drive_test.go
-@@ -898,3 +898,20 @@ func TestDeadSessionEnds(t *testing.T) {
+@@ -898,3 +898,53 @@ func TestDeadSessionEnds(t *testing.T) {
  		})
  	}
  }
@@ -633,5 +763,38 @@ index 1e777bd..5e4ba4d 100644
 +	sortByDuration(entries, true)
 +	if got := []string{entries[0].Name, entries[1].Name, entries[2].Name, entries[3].Name}; !slices.Equal(got, []string{"dir", "short", "long", "unknown"}) {
 +		t.Errorf("asc = %v", got)
++	}
++}
++
++func TestLiveDurationSortReadsEveryPage(t *testing.T) {
++	svc := newDriveService(t, func(w http.ResponseWriter, r *http.Request) {
++		if authAndTokenRoutes(w, r) {
++			return
++		}
++		if r.URL.Path != "/drive/v1/files" {
++			t.Errorf("unexpected request: %s", r.URL)
++			io.WriteString(w, `{"files":[]}`)
++			return
++		}
++		video := func(id string, dur int) string {
++			return fmt.Sprintf(`{"kind":"drive#file","id":%q,"name":%q,"mime_type":"video/mp4","phase":"PHASE_TYPE_COMPLETE","params":{"duration":"%d"}}`, id, id+".mp4", dur)
++		}
++		if r.URL.Query().Get("page_token") == "" {
++			fmt.Fprintf(w, `{"files":[%s,%s],"next_page_token":"p2"}`, video("a", 60), video("b", 3600))
++		} else {
++			fmt.Fprintf(w, `{"files":[%s],"next_page_token":""}`, video("c", 1800))
++		}
++	})
++	page, err := svc.List(ListRequest{View: "all", Sort: "duration"})
++	if err != nil {
++		t.Fatalf("list: %v", err)
++	}
++	if !page.Live || len(page.Entries) != 3 || page.NextPageToken != "" {
++		t.Fatalf("page = %+v, want all 3 live entries", page)
++	}
++	for i, id := range []string{"b", "c", "a"} {
++		if page.Entries[i].ID != id {
++			t.Errorf("entry %d = %s, want %s (sorted across pages)", i, page.Entries[i].ID, id)
++		}
 +	}
 +}
