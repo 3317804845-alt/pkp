@@ -741,9 +741,27 @@ index cdd4ce0..3851b4e 100644
  // response carried no media variants — a listing without usage=PLAY does not.
  func mediaDuration(f drive.File) float64 {
 diff --git a/internal/services/drive_test.go b/internal/services/drive_test.go
-index 1e777bd..f418dda 100644
+index 1e777bd..cd4b4bc 100644
 --- a/internal/services/drive_test.go
 +++ b/internal/services/drive_test.go
+@@ -164,7 +164,7 @@ func TestFilesViewLiveWalksTheTreeWithoutFolders(t *testing.T) {
+ 			io.WriteString(w, `{"files":[{"kind":"drive#folder","id":"d1","name":"A"}],"next_page_token":"p2"}`)
+ 			return
+ 		}
+-		io.WriteString(w, `{"files":[{"kind":"drive#folder","id":"d2","name":"B"},{"kind":"drive#file","id":"f1","name":"clip.mp4","parent_id":"d1"}],"next_page_token":"p3"}`)
++		io.WriteString(w, `{"files":[{"kind":"drive#folder","id":"d2","name":"B"},{"kind":"drive#file","id":"f1","name":"clip.mp4","parent_id":"d1","mime_type":"video/mp4","params":{"duration":"60"}}],"next_page_token":"p3"}`)
+ 	})
+ 
+ 	page, err := svc.List(ListRequest{View: "files", Category: "all"})
+@@ -340,7 +340,7 @@ func TestListServesFromIndexWhenReady(t *testing.T) {
+ 	rows := []index.Row{
+ 		{ID: "dir", ParentID: "", Kind: drive.KindFolder, Name: "My Saint", Category: "folder", ModifiedTime: "2026-01-02T00:00:00Z"},
+ 		{ID: "clip", ParentID: "dir", Kind: drive.KindFile, Name: "aRE38bwCAfw.mp4", MimeType: "video/mp4",
+-			Phase: drive.PhaseComplete, Category: "video", Size: 10, ModifiedTime: "2026-01-01T00:00:00Z"},
++			Phase: drive.PhaseComplete, Category: "video", Size: 10, ModifiedTime: "2026-01-01T00:00:00Z", Duration: 60},
+ 		{ID: "doc", ParentID: "", Kind: drive.KindFile, Name: "notes.txt", Category: "document", ModifiedTime: "2026-01-03T00:00:00Z"},
+ 	}
+ 	if err := s.store.Upsert(rows); err != nil {
 @@ -898,3 +898,53 @@ func TestDeadSessionEnds(t *testing.T) {
  		})
  	}
