@@ -69,7 +69,7 @@ jobs:
       - name: Build bundled libmpv
         run: make libmpv
       - name: Index tests
-        run: go test ./internal/index/
+        run: go test ./internal/index/ ./internal/services/
       - name: Build macOS DMG
         run: |
           make dist
